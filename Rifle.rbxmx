@@ -1,0 +1,641 @@
+<roblox version="4"><Item class="Tool" referent="RBX8"><Properties><string name="Name">Rifle</string><bool name="CanBeDropped">true</bool><bool name="RequiresHandle">true</bool><string name="ToolTip">Rifle - click to shoot, R to reload</string><CoordinateFrame name="Grip"><X>0</X><Y>-0.2</Y><Z>-0.5</Z><R00>0</R00><R01>0</R01><R02>1</R02><R10>1</R10><R11>0</R11><R12>0</R12><R20>0</R20><R21>1</R21><R22>0</R22></CoordinateFrame></Properties><Item class="Part" referent="RBX1"><Properties><string name="Name">Handle</string><bool name="Anchored">false</bool><bool name="CanCollide">false</bool><Vector3 name="size"><X>0.35</X><Y>0.6</Y><Z>2.6</Z></Vector3></Properties></Item><Item class="RemoteEvent" referent="RBX2"><Properties><string name="Name">Shoot</string></Properties></Item><Item class="RemoteEvent" referent="RBX3"><Properties><string name="Name">Reload</string></Properties></Item><Item class="RemoteEvent" referent="RBX4"><Properties><string name="Name">HitConfirm</string></Properties></Item><Item class="ModuleScript" referent="RBX5"><Properties><string name="Name">Config</string><ProtectedString name="Source"><![CDATA[-- Rifle settings. Tweak freely; both the server and the client read this.
+return {
+	-- Damage
+	Damage = 22,
+	HeadshotMultiplier = 2,
+	FriendlyFire = false,      -- false = no damage to players on your team
+
+	-- Fire control
+	RPM = 600,                 -- rounds per minute
+	Auto = true,               -- true = hold to spray, false = semi-auto
+	MagSize = 30,
+	ReloadTime = 2.2,          -- seconds
+	Range = 400,               -- studs
+	Spread = 1.0,              -- bullet cone, in degrees
+
+	-- Feel
+	Recoil = 1.1,              -- camera kick per shot, in degrees
+	RecoilRecovery = 12,       -- higher = settles faster
+	ShoulderOffset = Vector3.new(2.2, 0.6, 0), -- camera sits over the right shoulder
+	CameraDistance = 9,        -- studs behind the player while holding the gun
+
+	-- Look
+	TracerColor = Color3.fromRGB(255, 220, 120),
+
+	-- Optional: paste your own asset ids ("rbxassetid://123") for sounds/animations
+	FireSound = "",
+	ReloadSound = "",
+	HoldAnimationId = "",
+	ReloadAnimationId = "",
+}
+]]></ProtectedString></Properties></Item><Item class="Script" referent="RBX6"><Properties><string name="Name">Server</string><ProtectedString name="Source"><![CDATA[-- Rifle (server): builds the gun model, validates shots, deals damage, handles reloads.
+local Players = game:GetService("Players")
+local Debris = game:GetService("Debris")
+
+local tool = script.Parent
+local CFG = require(tool:WaitForChild("Config"))
+local handle = tool:WaitForChild("Handle")
+local shootEvent = tool:WaitForChild("Shoot")
+local reloadEvent = tool:WaitForChild("Reload")
+local hitEvent = tool:WaitForChild("HitConfirm")
+
+local ammo = CFG.MagSize
+local lastShot = 0
+local reloading = false
+local reloadToken = 0
+
+tool:SetAttribute("Ammo", ammo)
+tool:SetAttribute("MagSize", CFG.MagSize)
+tool:SetAttribute("Reloading", false)
+
+---------------------------------------------------------------------
+-- Gun model (built in code so the .rbxmx stays tiny)
+---------------------------------------------------------------------
+local DARK = Color3.fromRGB(38, 38, 42)
+local MID = Color3.fromRGB(70, 70, 76)
+
+local function addPart(name, size, offset, color)
+	local p = Instance.new("Part")
+	p.Name = name
+	p.Size = size
+	p.Color = color
+	p.Material = Enum.Material.Metal
+	p.CanCollide = false
+	p.CanQuery = false
+	p.CanTouch = false
+	p.Massless = true
+	p.CFrame = handle.CFrame * CFrame.new(offset)
+	local weld = Instance.new("WeldConstraint")
+	weld.Part0 = handle
+	weld.Part1 = p
+	weld.Parent = p
+	p.Parent = tool
+	return p
+end
+
+if not handle:FindFirstChild("Muzzle") then
+	handle.Size = Vector3.new(0.35, 0.6, 2.6)
+	handle.Color = DARK
+	handle.Material = Enum.Material.Metal
+	handle.CanCollide = false
+	handle.Massless = true
+
+	addPart("Barrel", Vector3.new(0.2, 0.2, 1.0), Vector3.new(0, 0.1, 1.8), MID)
+	addPart("Magazine", Vector3.new(0.3, 0.9, 0.45), Vector3.new(0, -0.7, 0.3), MID)
+	addPart("Stock", Vector3.new(0.3, 0.5, 0.9), Vector3.new(0, -0.05, -1.7), DARK)
+	addPart("Sight", Vector3.new(0.15, 0.2, 0.4), Vector3.new(0, 0.4, 0.3), MID)
+
+	local muzzle = Instance.new("Attachment")
+	muzzle.Name = "Muzzle"
+	muzzle.Position = Vector3.new(0, 0.1, 2.35)
+	muzzle.Parent = handle
+
+	local flash = Instance.new("PointLight")
+	flash.Name = "Flash"
+	flash.Color = Color3.fromRGB(255, 170, 60)
+	flash.Brightness = 6
+	flash.Range = 12
+	flash.Enabled = false
+	flash.Parent = muzzle
+
+	local sparks = Instance.new("ParticleEmitter")
+	sparks.Name = "Sparks"
+	sparks.Enabled = false
+	sparks.Rate = 0
+	sparks.Lifetime = NumberRange.new(0.06, 0.14)
+	sparks.Speed = NumberRange.new(10, 18)
+	sparks.SpreadAngle = Vector2.new(18, 18)
+	sparks.LightEmission = 1
+	sparks.Color = ColorSequence.new(Color3.fromRGB(255, 220, 130), Color3.fromRGB(255, 120, 30))
+	sparks.Size = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 0.6),
+		NumberSequenceKeypoint.new(1, 0),
+	})
+	sparks.Parent = muzzle
+
+	for _, name in { "Fire", "Reload" } do
+		local s = Instance.new("Sound")
+		s.Name = name
+		s.RollOffMaxDistance = 250
+		s.SoundId = if name == "Fire" then CFG.FireSound else CFG.ReloadSound
+		s.Parent = handle
+	end
+end
+
+local muzzle = handle:WaitForChild("Muzzle")
+
+---------------------------------------------------------------------
+-- Helpers
+---------------------------------------------------------------------
+local function getCharacter()
+	local char = tool.Parent
+	if char and char:IsA("Model") then
+		local hum = char:FindFirstChildOfClass("Humanoid")
+		if hum and hum.Health > 0 then
+			return char, hum
+		end
+	end
+	return nil, nil
+end
+
+local function applySpread(dir, degrees)
+	local angle = math.random() * math.pi * 2
+	local radius = math.sqrt(math.random()) * math.rad(degrees)
+	local cf = CFrame.lookAt(Vector3.zero, dir) * CFrame.Angles(math.sin(angle) * radius, math.cos(angle) * radius, 0)
+	return cf.LookVector
+end
+
+local function muzzleEffects()
+	local flash = muzzle:FindFirstChild("Flash")
+	local sparks = muzzle:FindFirstChild("Sparks")
+	if flash then
+		flash.Enabled = true
+		task.delay(0.05, function()
+			flash.Enabled = false
+		end)
+	end
+	if sparks then
+		sparks:Emit(6)
+	end
+	local fire = handle:FindFirstChild("Fire")
+	if fire then
+		fire:Play()
+	end
+end
+
+local function spawnTracer(from, to)
+	local dist = (to - from).Magnitude
+	if dist < 1 then
+		return
+	end
+	local t = Instance.new("Part")
+	t.Name = "Tracer"
+	t.Anchored = true
+	t.CanCollide = false
+	t.CanQuery = false
+	t.CanTouch = false
+	t.Material = Enum.Material.Neon
+	t.Color = CFG.TracerColor
+	t.Size = Vector3.new(0.06, 0.06, dist)
+	t.CFrame = CFrame.lookAt(from, to) * CFrame.new(0, 0, -dist / 2)
+	t.Parent = workspace
+	Debris:AddItem(t, 0.06)
+end
+
+---------------------------------------------------------------------
+-- Shooting
+---------------------------------------------------------------------
+shootEvent.OnServerEvent:Connect(function(player, origin, direction)
+	if typeof(origin) ~= "Vector3" or typeof(direction) ~= "Vector3" then
+		return
+	end
+	if not (direction.Magnitude > 0.1) then
+		return
+	end
+
+	local char = getCharacter()
+	if not char or Players:GetPlayerFromCharacter(char) ~= player then
+		return
+	end
+	if reloading or ammo <= 0 then
+		return
+	end
+
+	local now = os.clock()
+	if now - lastShot < (60 / CFG.RPM) * 0.9 then
+		return
+	end
+
+	local head = char:FindFirstChild("Head")
+	if not head or not ((origin - head.Position).Magnitude < 20) then
+		return
+	end
+
+	lastShot = now
+	ammo -= 1
+	tool:SetAttribute("Ammo", ammo)
+	muzzleEffects()
+
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = { char }
+	params.IgnoreWater = true
+
+	-- Don't let a muzzle poking through a wall shoot through it
+	if workspace:Raycast(head.Position, origin - head.Position, params) then
+		origin = head.Position
+	end
+
+	local dir = applySpread(direction.Unit, CFG.Spread)
+	local result = workspace:Raycast(origin, dir * CFG.Range, params)
+	local endPos = if result then result.Position else origin + dir * CFG.Range
+	spawnTracer(muzzle.WorldPosition, endPos)
+
+	if not result then
+		return
+	end
+
+	local model = result.Instance:FindFirstAncestorOfClass("Model")
+	local targetHum = model and model:FindFirstChildOfClass("Humanoid")
+	if not targetHum or targetHum.Health <= 0 then
+		return
+	end
+
+	local targetPlayer = Players:GetPlayerFromCharacter(model)
+	if targetPlayer and targetPlayer ~= player and not CFG.FriendlyFire then
+		if player.Team and targetPlayer.Team == player.Team then
+			return
+		end
+	end
+
+	local isHead = result.Instance.Name == "Head"
+	targetHum:TakeDamage(CFG.Damage * (if isHead then CFG.HeadshotMultiplier else 1))
+	hitEvent:FireClient(player, isHead, targetHum.Health <= 0)
+end)
+
+---------------------------------------------------------------------
+-- Reloading
+---------------------------------------------------------------------
+local function cancelReload()
+	reloadToken += 1
+	reloading = false
+	tool:SetAttribute("Reloading", false)
+end
+
+reloadEvent.OnServerEvent:Connect(function(player)
+	local char = getCharacter()
+	if not char or Players:GetPlayerFromCharacter(char) ~= player then
+		return
+	end
+	if reloading or ammo >= CFG.MagSize then
+		return
+	end
+
+	reloading = true
+	reloadToken += 1
+	local token = reloadToken
+	tool:SetAttribute("Reloading", true)
+
+	local snd = handle:FindFirstChild("Reload")
+	if snd then
+		snd:Play()
+	end
+
+	task.delay(CFG.ReloadTime, function()
+		if token ~= reloadToken then
+			return -- cancelled (unequipped / died)
+		end
+		ammo = CFG.MagSize
+		reloading = false
+		tool:SetAttribute("Ammo", ammo)
+		tool:SetAttribute("Reloading", false)
+	end)
+end)
+
+tool.Unequipped:Connect(cancelReload)
+]]></ProtectedString></Properties></Item><Item class="LocalScript" referent="RBX7"><Properties><string name="Name">Client</string><ProtectedString name="Source"><![CDATA[-- Rifle (client): over-the-shoulder camera, aiming, HUD (ammo + health), recoil, reload input.
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local ContextActionService = game:GetService("ContextActionService")
+local TweenService = game:GetService("TweenService")
+
+local tool = script.Parent
+local CFG = require(tool:WaitForChild("Config"))
+local shootEvent = tool:WaitForChild("Shoot")
+local reloadEvent = tool:WaitForChild("Reload")
+local hitEvent = tool:WaitForChild("HitConfirm")
+local handle = tool:WaitForChild("Handle")
+
+local player = Players.LocalPlayer
+
+local equipped = false
+local firing = false
+local lastShot = 0
+local character, humanoid
+local recoil, recoilTarget = 0, 0
+local hud -- table of HUD instances
+local conns = {}
+local savedZoom
+local holdTrack, reloadTrack
+
+---------------------------------------------------------------------
+-- HUD
+---------------------------------------------------------------------
+local function make(class, props, parent)
+	local o = Instance.new(class)
+	for k, v in props do
+		o[k] = v
+	end
+	o.Parent = parent
+	return o
+end
+
+local function buildHud()
+	local gui = make("ScreenGui", {
+		Name = "RifleHUD",
+		ResetOnSpawn = false,
+		IgnoreGuiInset = true,
+	}, player:WaitForChild("PlayerGui"))
+
+	-- Ammo counter (bottom right)
+	local ammoFrame = make("Frame", {
+		AnchorPoint = Vector2.new(1, 1),
+		Position = UDim2.new(1, -24, 1, -24),
+		Size = UDim2.fromOffset(150, 54),
+		BackgroundColor3 = Color3.new(0, 0, 0),
+		BackgroundTransparency = 0.45,
+		BorderSizePixel = 0,
+	}, gui)
+	make("UICorner", { CornerRadius = UDim.new(0, 10) }, ammoFrame)
+	local ammoLabel = make("TextLabel", {
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+		RichText = true,
+		Text = "",
+		TextColor3 = Color3.new(1, 1, 1),
+		Font = Enum.Font.GothamMedium,
+		TextSize = 20,
+	}, ammoFrame)
+
+	-- Health bar (bottom centre)
+	local healthBack = make("Frame", {
+		AnchorPoint = Vector2.new(0.5, 1),
+		Position = UDim2.new(0.5, 0, 1, -34),
+		Size = UDim2.fromOffset(240, 10),
+		BackgroundColor3 = Color3.fromRGB(20, 20, 20),
+		BackgroundTransparency = 0.3,
+		BorderSizePixel = 0,
+	}, gui)
+	make("UICorner", { CornerRadius = UDim.new(1, 0) }, healthBack)
+	local healthFill = make("Frame", {
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = Color3.fromRGB(80, 220, 90),
+		BorderSizePixel = 0,
+	}, healthBack)
+	make("UICorner", { CornerRadius = UDim.new(1, 0) }, healthFill)
+
+	-- Crosshair (centre of the screen = where bullets go)
+	local cross = make("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(40, 40),
+		BackgroundTransparency = 1,
+	}, gui)
+	local function line(x, y, w, h)
+		make("Frame", {
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.new(0.5, x, 0.5, y),
+			Size = UDim2.fromOffset(w, h),
+			BackgroundColor3 = Color3.new(1, 1, 1),
+			BorderSizePixel = 0,
+		}, cross)
+	end
+	line(0, 0, 3, 3)
+	line(-9, 0, 8, 2)
+	line(9, 0, 8, 2)
+	line(0, -9, 2, 8)
+	line(0, 9, 2, 8)
+
+	local marker = make("TextLabel", {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(40, 40),
+		BackgroundTransparency = 1,
+		Text = "✕",
+		Font = Enum.Font.GothamBold,
+		TextSize = 30,
+		TextColor3 = Color3.new(1, 1, 1),
+		TextTransparency = 1,
+	}, gui)
+
+	return { gui = gui, ammo = ammoLabel, healthFill = healthFill, marker = marker }
+end
+
+local function refreshAmmo()
+	if not hud then
+		return
+	end
+	local mag = tool:GetAttribute("MagSize") or CFG.MagSize
+	local cur = tool:GetAttribute("Ammo") or mag
+	if tool:GetAttribute("Reloading") then
+		hud.ammo.Text = '<font size="20" color="#ffd36b"><b>RELOADING</b></font>'
+		return
+	end
+	local color = if cur <= mag * 0.25 then "#ff5a4d" else "#ffffff"
+	hud.ammo.Text = string.format(
+		'<font size="34" color="%s"><b>%d</b></font> <font size="18" color="#aaaaaa">/ %d</font>',
+		color, cur, mag
+	)
+end
+
+local function refreshHealth()
+	if not hud or not humanoid then
+		return
+	end
+	local frac = math.clamp(humanoid.Health / math.max(humanoid.MaxHealth, 1), 0, 1)
+	local color = Color3.fromRGB(235, 70, 60):Lerp(Color3.fromRGB(80, 220, 90), frac)
+	TweenService:Create(hud.healthFill, TweenInfo.new(0.15), {
+		Size = UDim2.fromScale(frac, 1),
+		BackgroundColor3 = color,
+	}):Play()
+end
+
+hitEvent.OnClientEvent:Connect(function(isHead, killed)
+	if not hud then
+		return
+	end
+	hud.marker.TextColor3 = if killed or isHead then Color3.fromRGB(255, 70, 60) else Color3.new(1, 1, 1)
+	hud.marker.TextTransparency = 0
+	TweenService:Create(hud.marker, TweenInfo.new(0.25), { TextTransparency = 1 }):Play()
+end)
+
+---------------------------------------------------------------------
+-- Shooting
+---------------------------------------------------------------------
+local function requestReload()
+	if not equipped or tool:GetAttribute("Reloading") then
+		return
+	end
+	local mag = tool:GetAttribute("MagSize") or CFG.MagSize
+	if (tool:GetAttribute("Ammo") or 0) >= mag then
+		return
+	end
+	reloadEvent:FireServer()
+	if reloadTrack then
+		reloadTrack:Play()
+	end
+end
+
+local function aimPoint()
+	local cam = workspace.CurrentCamera
+	local vp = cam.ViewportSize
+	local ray = cam:ViewportPointToRay(vp.X / 2, vp.Y / 2)
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = { character }
+	params.IgnoreWater = true
+	local hit = workspace:Raycast(ray.Origin, ray.Direction * CFG.Range, params)
+	return if hit then hit.Position else ray.Origin + ray.Direction * CFG.Range
+end
+
+local function tryFire()
+	if not equipped or tool:GetAttribute("Reloading") then
+		return
+	end
+	local now = os.clock()
+	if now - lastShot < 60 / CFG.RPM then
+		return
+	end
+	if (tool:GetAttribute("Ammo") or 0) <= 0 then
+		requestReload()
+		return
+	end
+	lastShot = now
+
+	local muzzle = handle:FindFirstChild("Muzzle")
+	local from = if muzzle then muzzle.WorldPosition else handle.Position
+	local dir = aimPoint() - from
+	if dir.Magnitude < 0.5 then
+		dir = workspace.CurrentCamera.CFrame.LookVector
+	end
+	shootEvent:FireServer(from, dir.Unit)
+
+	recoilTarget = math.min(recoilTarget + CFG.Recoil, 8)
+end
+
+local function startFiring()
+	if firing then
+		return
+	end
+	firing = true
+	task.spawn(function()
+		while firing and equipped do
+			tryFire()
+			if not CFG.Auto then
+				break
+			end
+			task.wait(60 / CFG.RPM)
+		end
+		firing = false
+	end)
+end
+
+---------------------------------------------------------------------
+-- Equip / unequip
+---------------------------------------------------------------------
+local function loadTrack(id)
+	if id == "" or not humanoid then
+		return nil
+	end
+	local animator = humanoid:FindFirstChildOfClass("Animator")
+	if not animator then
+		return nil
+	end
+	local anim = Instance.new("Animation")
+	anim.AnimationId = id
+	local track = animator:LoadAnimation(anim)
+	track.Priority = Enum.AnimationPriority.Action
+	return track
+end
+
+local function onEquipped()
+	character = tool.Parent
+	humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	if not humanoid or not root then
+		return
+	end
+	equipped = true
+	hud = buildHud()
+	refreshAmmo()
+	refreshHealth()
+
+	-- over-the-shoulder camera
+	savedZoom = { min = player.CameraMinZoomDistance, max = player.CameraMaxZoomDistance }
+	player.CameraMaxZoomDistance = CFG.CameraDistance
+	player.CameraMinZoomDistance = CFG.CameraDistance
+	TweenService:Create(humanoid, TweenInfo.new(0.25), { CameraOffset = CFG.ShoulderOffset }):Play()
+	UserInputService.MouseIconEnabled = false
+	humanoid.AutoRotate = false
+
+	holdTrack = loadTrack(CFG.HoldAnimationId)
+	if holdTrack then
+		holdTrack.Looped = true
+		holdTrack:Play()
+	end
+	reloadTrack = loadTrack(CFG.ReloadAnimationId)
+
+	table.insert(conns, tool:GetAttributeChangedSignal("Ammo"):Connect(refreshAmmo))
+	table.insert(conns, tool:GetAttributeChangedSignal("Reloading"):Connect(refreshAmmo))
+	table.insert(conns, humanoid.HealthChanged:Connect(refreshHealth))
+
+	ContextActionService:BindAction("RifleReload", function(_, state)
+		if state == Enum.UserInputState.Begin then
+			requestReload()
+		end
+		return Enum.ContextActionResult.Pass
+	end, true, Enum.KeyCode.R)
+
+	RunService:BindToRenderStep("RifleCamera", Enum.RenderPriority.Camera.Value + 1, function(dt)
+		local cam = workspace.CurrentCamera
+		-- recoil kick, then recover
+		recoil += (recoilTarget - recoil) * math.min(1, dt * 30)
+		recoilTarget -= recoilTarget * math.min(1, dt * CFG.RecoilRecovery)
+		cam.CFrame *= CFrame.Angles(math.rad(recoil), 0, 0)
+
+		-- keep the cursor locked and turn the character to face where we aim
+		UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter
+		local look = cam.CFrame.LookVector
+		local flat = Vector3.new(look.X, 0, look.Z)
+		if flat.Magnitude > 0.01 and root.Parent then
+			root.CFrame = CFrame.lookAt(root.Position, root.Position + flat)
+		end
+	end)
+end
+
+local function onUnequipped()
+	if not equipped then
+		return
+	end
+	equipped = false
+	firing = false
+	recoil, recoilTarget = 0, 0
+
+	RunService:UnbindFromRenderStep("RifleCamera")
+	ContextActionService:UnbindAction("RifleReload")
+	for _, c in conns do
+		c:Disconnect()
+	end
+	table.clear(conns)
+
+	if holdTrack then
+		holdTrack:Stop()
+		holdTrack = nil
+	end
+	reloadTrack = nil
+
+	if humanoid then
+		humanoid.AutoRotate = true
+		TweenService:Create(humanoid, TweenInfo.new(0.25), { CameraOffset = Vector3.zero }):Play()
+	end
+	if savedZoom then
+		player.CameraMaxZoomDistance = savedZoom.max
+		player.CameraMinZoomDistance = savedZoom.min
+	end
+	UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+	UserInputService.MouseIconEnabled = true
+
+	if hud then
+		hud.gui:Destroy()
+		hud = nil
+	end
+end
+
+tool.Equipped:Connect(onEquipped)
+tool.Unequipped:Connect(onUnequipped)
+tool.Activated:Connect(startFiring)
+tool.Deactivated:Connect(function()
+	firing = false
+end)
+]]></ProtectedString></Properties></Item></Item></roblox>
